@@ -5,7 +5,7 @@ import type {
   LocatorChain,
 } from "@browserbasehq/stagehand-protocol/types";
 import type { Protocol } from "devtools-protocol";
-import { ApcFrameSnapshot } from "./annotatedPageContent/documents.js";
+import { ApcFrameChangedError, ApcFrameSnapshot } from "./annotatedPageContent/documents.js";
 import {
   queryAnnotatedPageContentCandidates,
   operationActions,
@@ -19,6 +19,7 @@ import type { Page } from "./page.js";
 import type { Progress } from "./progress.js";
 
 const MATCH_PROBABILITY_THRESHOLD = 0.5;
+const FRAME_RETRY_DELAY_MS = 50;
 
 export type PromptDecision = (
   input: Omit<DecisionRequestParams, "remainingTimeoutMs">,
@@ -42,6 +43,13 @@ export type PromptTargetResult =
     }
   | { status: "refused"; decision: DecisionRequestResult };
 
+type PreparedPrompt = {
+  frames: ApcFrameSnapshot;
+  tree: string;
+  candidates: readonly { id: string }[];
+  targets: ReadonlyMap<string, ElementChainTarget>;
+};
+
 export class PromptTargetResolver {
   constructor(
     private readonly page: Page,
@@ -52,28 +60,13 @@ export class PromptTargetResolver {
   async resolve(request: PromptTargetRequest, progress: Progress): Promise<PromptTargetResult> {
     progress.throwIfStopped();
     return progress.run("resolving prompt target", async () => {
-      const frames = new ApcFrameSnapshot(this.page, progress);
-      if (frames.getSession(this.root.frameId) !== this.root.session)
-        throw new Error("Prompt scope frame is no longer available");
-      const scopes = await this.resolveScopes(request.prefix, frames, progress);
-      frames.assertUnchanged();
-      if (!scopes.length) return { status: "no_match", reason: "no_scope" };
-
-      const { tree, candidates, targetsById } = await queryAnnotatedPageContentCandidates(
-        this.page,
-        { scopes, operation: request.operation },
-        progress,
-      );
-      frames.assertUnchanged();
-      if (!candidates.length) return { status: "no_match", reason: "no_candidates" };
-
-      const originalTargets = new Map<string, ElementChainTarget>();
-      for (const candidate of candidates) {
-        const target = targetsById.get(candidate.id);
-        if (!target || frames.getSession(target.frameId) !== target.session)
-          throw new Error("Prompt candidate target is no longer available");
-        originalTargets.set(candidate.id, { ...target });
+      let prepared = await this.prepare(request, progress);
+      while (!prepared) {
+        await progress.delay(FRAME_RETRY_DELAY_MS);
+        prepared = await this.prepare(request, progress);
       }
+      if ("status" in prepared) return prepared;
+      const { frames, tree, candidates, targets: originalTargets } = prepared;
 
       const operation = operationActions[request.operation];
       const instructions = [
@@ -131,11 +124,56 @@ export class PromptTargetResolver {
     });
   }
 
+  /** Returns nothing when a scoped frame is not ready yet & the page should be read again. */
+  private async prepare(
+    request: PromptTargetRequest,
+    progress: Progress,
+  ): Promise<PreparedPrompt | Extract<PromptTargetResult, { status: "no_match" }> | undefined> {
+    const scopedFrameIds: string[] = [];
+    // A load that ends partway through still leaves this attempt with the earlier document.
+    let wasLoading = false;
+    const loading = () =>
+      (wasLoading ||= scopedFrameIds.some((frameId) => this.page.registry.isLoading(frameId)));
+    try {
+      const frames = new ApcFrameSnapshot(this.page, progress);
+      if (frames.getSession(this.root.frameId) !== this.root.session)
+        throw new Error("Prompt scope frame is no longer available");
+      const scopes = await this.resolveScopes(request.prefix, frames, progress, scopedFrameIds);
+      if (!scopes) return undefined;
+      loading();
+      frames.assertUnchanged();
+      if (!scopes.length) return { status: "no_match", reason: "no_scope" };
+
+      const { tree, candidates, targetsById } = await queryAnnotatedPageContentCandidates(
+        this.page,
+        { scopes, operation: request.operation },
+        progress,
+      );
+      frames.assertUnchanged();
+      if (!candidates.length)
+        return loading() ? undefined : { status: "no_match", reason: "no_candidates" };
+
+      const targets = new Map<string, ElementChainTarget>();
+      for (const candidate of candidates) {
+        const target = targetsById.get(candidate.id);
+        if (!target || frames.getSession(target.frameId) !== target.session)
+          throw new Error("Prompt candidate target is no longer available");
+        targets.set(candidate.id, { ...target });
+      }
+      return { frames, tree, candidates, targets };
+    } catch (error) {
+      progress.throwIfStopped();
+      if (error instanceof ApcFrameChangedError || loading()) return undefined;
+      throw error;
+    }
+  }
+
   private async resolveScopes(
     prefix: LocatorChain | undefined,
     frames: ApcFrameSnapshot,
     progress: Progress,
-  ): Promise<ApcScope[]> {
+    scopedFrameIds: string[],
+  ): Promise<ApcScope[] | undefined> {
     if (prefix === undefined) return [{ type: "document", frameId: this.root.frameId }];
     const matches = await new FrameChainResolver(this.page, this.root).resolve(
       prefix,
@@ -176,8 +214,10 @@ export class PromptTargetResolver {
               throw error;
             continue;
           }
-          if (scopeIds.has(`${tree.frame.id}:${owner.backendNodeId}`))
+          if (scopeIds.has(`${tree.frame.id}:${owner.backendNodeId}`)) {
+            scopedFrameIds.push(child.frame.id);
             frames.getSession(child.frame.id);
+          }
           owners.add(owner.backendNodeId);
         }
         await visit(child);
@@ -185,9 +225,12 @@ export class PromptTargetResolver {
     };
     if (matches.targets.length) await visit(this.page.getFullFrameTree());
     frames.assertUnchanged();
-    return matches.targets.map((target) => ({
-      type: ownersByParent.get(target.frameId)!.has(target.backendNodeId) ? "frame" : "element",
-      target,
-    }));
+    const scopes: ApcScope[] = [];
+    for (const { isFrame, ...target } of matches.targets) {
+      const hasFrame = ownersByParent.get(target.frameId)!.has(target.backendNodeId);
+      if (isFrame && !hasFrame) return undefined;
+      scopes.push({ type: hasFrame ? "frame" : "element", target });
+    }
+    return scopes;
   }
 }
