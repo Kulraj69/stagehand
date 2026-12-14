@@ -142,7 +142,10 @@ export class PromptTargetResolver {
       if (!scopes) return undefined;
       loading();
       frames.assertUnchanged();
-      if (!scopes.length) return { status: "no_match", reason: "no_scope" };
+      if (!scopes.length)
+        return Number.isFinite(progress.remainingMs())
+          ? undefined
+          : { status: "no_match", reason: "no_scope" };
 
       const { tree, candidates, targetsById } = await queryAnnotatedPageContentCandidates(
         this.page,

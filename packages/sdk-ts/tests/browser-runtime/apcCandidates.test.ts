@@ -792,6 +792,52 @@ describe("scoped APC candidates in Chrome", () => {
         expect(button.contentFrameId).toBeUndefined();
       });
 
+      it.each([
+        { name: "a slow same-origin iframe" },
+        { name: "a slow out-of-process iframe", hostname: "child.test" },
+      ])("waits for a prefix inside $name", async ({ hostname }) => {
+        const { sdkPage, choose } = publicPage();
+        await insert(childUrl("/slow-child", hostname));
+        await sdkPage
+          .locator("#fresh")
+          .locator("body")
+          .getByPrompt("child action")
+          .click({ timeout: 10_000 });
+        const button = await target({
+          steps: [
+            { type: "query", selector: { kind: "css", value: "#fresh" } },
+            { type: "query", selector: { kind: "css", value: "#child-button" } },
+          ],
+        });
+        expect(
+          await callTarget(
+            button,
+            "function() { return this.ownerDocument.body.dataset.clicked; }",
+          ),
+        ).toBe("yes");
+        expect(choose).toHaveBeenCalledOnce();
+      });
+
+      it("waits for a prefix that appears later, & times out on one that never does", async () => {
+        const { sdkPage, choose } = publicPage();
+        await page.evaluate(() => {
+          setTimeout(() => {
+            const late = document.createElement("section");
+            late.id = "late";
+            late.innerHTML = `<button onclick="document.body.dataset.clicked='late'">Late action</button>`;
+            document.body.append(late);
+          }, 500);
+        });
+        await sdkPage.locator("#late").getByPrompt("late action").click({ timeout: 10_000 });
+        expect(await page.evaluate(() => document.body.dataset.clicked)).toBe("late");
+        expect(choose).toHaveBeenCalledOnce();
+
+        await expect(
+          sdkPage.locator("#never").getByPrompt("late action").click({ timeout: 300 }),
+        ).rejects.toThrow("timed out after 300ms");
+        expect(choose).toHaveBeenCalledOnce();
+      });
+
       it("times out when the iframe takes longer than the action allows", async () => {
         const { sdkPage, choose } = publicPage();
         await insert(childUrl("/slow-child"));
@@ -926,7 +972,7 @@ describe("scoped APC candidates in Chrome", () => {
     it("skips inference for empty prefixes & scopes without eligible descendants", async () => {
       const choose = chooseFirst();
       const capture = vi.spyOn(page, "captureAnnotatedPageContent");
-      expect(await resolvePrompt(choose, { prefix: css(".missing") })).toEqual({
+      expect(await resolvePrompt(choose, { prefix: css(".missing") }, 0)).toEqual({
         status: "no_match",
         reason: "no_scope",
       });
