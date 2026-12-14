@@ -1250,7 +1250,8 @@ export class StagehandRuntime {
           this.resolveUnderstudyPage(params.pageId),
           params,
           operation,
-          (input, context) => this.decide(input, context, started),
+          (input, context, signal) =>
+            this.decide(input, context, signal ? AbortSignal.any([started, signal]) : started),
           progress,
           limits,
         );
